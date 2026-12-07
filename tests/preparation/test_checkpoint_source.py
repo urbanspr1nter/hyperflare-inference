@@ -662,3 +662,21 @@ def test_single_file_carrier_overlay_works_under_remote_source_peer_rank(tmp_pat
         if client is not None:
             client.close()
         root.close()
+
+
+def test_column_selections_of_shared_rows_read_each_block_once(tmp_path, monkeypatch):
+    read, reads = os.pread, []
+
+    def pread(descriptor, length, offset):
+        reads.append((length, offset))
+        return read(descriptor, length, offset)
+
+    with connected(tmp_path) as (client, server, start):
+        monkeypatch.setattr(os, "pread", pread)
+        # Two ranks select different columns of the same four rows, eight bytes apart.
+        assert client.read("weights.safetensors", start, 2, 4, 8) == bytes((0, 1, 8, 9, 16, 17, 24, 25))
+        assert client.read("weights.safetensors", start + 2, 2, 4, 8) == bytes((2, 3, 10, 11, 18, 19, 26, 27))
+        assert len(reads) == 1
+        # A contiguous range bypasses the shared blocks.
+        assert client.read("weights.safetensors", start, 4) == bytes(range(4))
+        assert len(reads) == 2

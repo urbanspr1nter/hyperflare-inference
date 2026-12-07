@@ -4,6 +4,7 @@
 
 """Serve immutable checkpoint ranges while peer ranks retain only metadata."""
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -24,6 +25,20 @@ import time
 
 BLOCK_BYTES = 4 << 20
 METADATA_BYTES = 256 << 20
+# Source blocks rank zero retains for peers that select different columns of the same rows.
+SHARED_BYTES = 2 << 30
+# Compiled row layouts by (column bytes, row stride, rows); rows is a power of two up to _LAYOUT_ROWS.
+_LAYOUT_ROWS = 512
+_LAYOUTS = {}
+
+
+def _layout(width, stride, rows):
+    """A layout whose fields are one column range of each of `rows` rows `stride` bytes apart."""
+    layout = _LAYOUTS.get((width, stride, rows))
+    if layout is None:
+        layout = struct.Struct(f"{width}s{stride - width}x" * (rows - 1) + f"{width}s")
+        _LAYOUTS[width, stride, rows] = layout
+    return layout
 MARKER = ".flare-remote-source.json"
 _OWNER = ContextVar("flare_checkpoint_source", default=None)
 
@@ -190,10 +205,55 @@ def release_read_pages(descriptor, offset=0, length=0):
     os.posix_fadvise(descriptor, first, size, os.POSIX_FADV_DONTNEED)
 
 
+class SharedBlocks:
+    """Recently read source blocks, each read once for every peer that selects from it.
+
+    Every rank of a column-sharded tensor requests its own columns of each row. The rows that hold
+    them are the same file blocks for all ranks, read from storage by the first request and served
+    from memory to the others while they stay among the most recently used.
+    """
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.blocks, self.loading = OrderedDict(), {}
+        self.lock = threading.Lock()
+
+    def block(self, key, load):
+        while True:
+            with self.lock:
+                data = self.blocks.get(key)
+                if data is not None:
+                    self.blocks.move_to_end(key)
+                    return data
+                loaded = self.loading.get(key)
+                if loaded is None:
+                    loaded = self.loading[key] = threading.Event()
+                    break
+            # Another request is reading this block; its failure leaves the block absent, and this
+            # request then reads it itself.
+            loaded.wait()
+        try:
+            data = load()
+            with self.lock:
+                self.blocks[key] = data
+                while len(self.blocks) > self.capacity:
+                    self.blocks.popitem(last=False)
+            return data
+        finally:
+            with self.lock:
+                del self.loading[key]
+            loaded.set()
+
+    def clear(self):
+        with self.lock:
+            self.blocks.clear()
+
+
 class RootSource:
     """Own authenticated source descriptors until all peer loading sessions end."""
 
     def __init__(self, snapshot, checkpoint):
+        self.shared = SharedBlocks(SHARED_BYTES // BLOCK_BYTES)
         self.snapshot = Path(snapshot).resolve()
         if (self.snapshot / MARKER).exists():
             raise ValueError("a metadata-only remote source cannot publish a checkpoint")
@@ -242,6 +302,10 @@ class RootSource:
         held = self.files[relative_name(name)]
         extent = row_extent(held.identity[2], offset, width, rows, stride)
         held.validate()
+        if rows > 1 and stride > width:
+            result = self._columns(held, offset, width, rows, stride, extent)
+            held.validate()
+            return result
         raw = os.pread(held.descriptor, extent, offset)
         if len(raw) != extent:
             raise ConnectionError("checkpoint source read was truncated")
@@ -250,7 +314,45 @@ class RootSource:
         release_read_pages(held.descriptor, offset, extent)
         return result
 
+    def _columns(self, held, offset, width, rows, stride, extent):
+        """Select one column range of consecutive rows from blocks that other ranks' columns share."""
+        def block(index):
+            return self.shared.block((held.name, index), lambda: self._block(held, index))
+
+        selected = []
+        row = 0
+        while row < rows:
+            position = offset + row * stride
+            index = position // BLOCK_BYTES
+            source, start = block(index), position % BLOCK_BYTES
+            # Rows that end inside this block are selected together, a power of two at a time; a
+            # row that crosses into the next block is assembled from both.
+            inside = (len(source) - start - width) // stride + 1 if start + width <= len(source) else 0
+            if inside:
+                count = min(rows - row, inside, _LAYOUT_ROWS)
+                count = 1 << count.bit_length() - 1
+                selected.extend(_layout(width, stride, count).unpack_from(source, start))
+                row += count
+                continue
+            head = len(source) - start
+            following = block(index + 1) if len(source) == BLOCK_BYTES else b""
+            if head + len(following) < width:
+                raise ConnectionError("checkpoint source read was truncated")
+            selected.append(bytes(source[start:]) + bytes(following[:width - head]))
+            row += 1
+        return b"".join(selected)
+
+    def _block(self, held, index):
+        offset = index * BLOCK_BYTES
+        length = min(BLOCK_BYTES, held.identity[2] - offset)
+        data = os.pread(held.descriptor, length, offset)
+        if len(data) != length:
+            raise ConnectionError("checkpoint source read was truncated")
+        release_read_pages(held.descriptor, offset, length)
+        return data
+
     def close(self):
+        self.shared.clear()
         for held in self.files.values():
             release_read_pages(held.descriptor)
             os.close(held.descriptor)
