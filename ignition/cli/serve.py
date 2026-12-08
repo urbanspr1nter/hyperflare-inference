@@ -23,7 +23,9 @@ from .preparation import Host, derive, fetch, resolve_model, resolve_parameters,
 # UTF-16 unit) and message structure stay well within this for prompts that fill the context.
 _BODY_BYTES_PER_TOKEN = 32
 # Matches Helios's HTTP admission cap (`helios/src/server.rs`, `Server::start`).
-_MAX_BODY_BYTES = 256 << 20
+_MAX_BODY_BYTES = 1024 << 20
+# Multi-turn multimodal requests accumulate inline image payloads across context turns.
+_VISION_BODY_BYTES_PER_TOKEN = 1024
 
 
 def _checkpoint_fabric(args):
@@ -61,6 +63,11 @@ def _keep_reserve(plan, usage) -> None:
 def _server_options(configuration, model, plan) -> dict:
     """Derive native server settings independently of preparation's physical KV backing."""
     recipe, checkpoint = plan.recipe, plan.checkpoint
+    image_body_bytes = (
+        max(plan.max_images * recipe.image_bytes, plan.declared_context * _VISION_BODY_BYTES_PER_TOKEN)
+        if plan.max_images > 0
+        else 0
+    )
     return {
         "model_id": model.model_id, "served_names": [recipe.served_name(checkpoint)],
         "reserve_bytes": plan.reserve_bytes,
@@ -68,7 +75,7 @@ def _server_options(configuration, model, plan) -> dict:
         "queue_capacity": 4 * plan.concurrency, "frontend_workers": plan.concurrency,
         "max_body_bytes": min(
             _MAX_BODY_BYTES,
-            plan.max_images * recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN,
+            image_body_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN,
         ),
         "context_hint": "context is limited by the checkpoint and available cache capacity",
         "capacity_hint": "--max-concurrency sets the request limit; a lower [memory] reserve leaves more KV pages",

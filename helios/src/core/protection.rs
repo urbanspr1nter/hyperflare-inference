@@ -2021,6 +2021,7 @@ mod tests {
             peers: vec![],
             execution: Some(runtime::Execution::default()),
             roce: None,
+            roce_communicators: vec![],
             prepared_weights: None,
             compressed_prepared_weights: None,
             external_extents: vec![],

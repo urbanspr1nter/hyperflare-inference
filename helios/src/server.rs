@@ -273,7 +273,7 @@ impl Server {
         }
         if !(1..=64).contains(&config.frontend_workers)
             || config.max_body_bytes == 0
-            || config.max_body_bytes > 256 * 1024 * 1024
+            || config.max_body_bytes > 1024 * 1024 * 1024
         {
             return Err("invalid HTTP admission limits".into());
         }

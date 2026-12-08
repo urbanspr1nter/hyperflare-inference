@@ -120,7 +120,7 @@ def _capture_order(names, compiled, coordinator):
 
 @_defer_full_collection()
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
-                     collective=None, coordinator=None, compile_decoder=True, materialize=None,
+                     collective=None, additional_collectives=(), coordinator=None, compile_decoder=True, materialize=None,
                      progress=None, label="Prepare serving graphs", cache_root=None, retain_graphs=False,
                      warmup_storage=None, capture_names=None, before_run=None,
                      report_catalog=True, retain_forwards=False, compile_options=None,
@@ -152,6 +152,13 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     if len(set(names)) != len(names) or not set(names) <= functions.keys():
         raise ValueError("capture selection must name distinct prepared forwards")
     graphs, compiled = {}, {}
+    capture_collectives = []
+    seen_collectives = set()
+    for item in (collective, *additional_collectives):
+        if item is not None and id(item) not in seen_collectives:
+            seen_collectives.add(id(item))
+            capture_collectives.append(item)
+    capture_collectives = tuple(capture_collectives)
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
     warm = _warmup_stream(device)
     warmup_pool = warmup_storage.warmup_pool() if hasattr(warmup_storage, "warmup_pool") else None
@@ -185,7 +192,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             warm.wait_stream(torch.cuda.current_stream(device))
             warm.wait_stream(stream)
             retention = nullcontext() if warmup_storage is None else warmup_storage.retain_transient_backing()
-            with retention, warmup_wait(collective, coordinator):
+            with retention, warmup_wait(capture_collectives, coordinator):
                 with torch.cuda.stream(warm):
                     prepare_kwargs = dict(progress=progress, coordinator=coordinator,
                                           materialize=materialize, warmup=warmup, before_run=before_run)
@@ -273,7 +280,6 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 stream.wait_stream(torch.cuda.current_stream(device))
                 exporting = retain_graphs and warmup_storage is not None
                 graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                communication = nullcontext() if collective is None else collective.capture(stream=stream)
                 def memory_detail():
                     free, total = torch.cuda.mem_get_info(device)
                     allocated = torch.cuda.memory_allocated(device)
@@ -291,8 +297,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         with torch.cuda.stream(warm):
                             before_run(name)
                         stream.wait_stream(warm)
-                    with _track_capture_min_compute_sms() as sm_tracker:
-                        with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
+                    with _track_capture_min_compute_sms() as sm_tracker, ExitStack() as comm_stack:
+                        for item in capture_collectives:
+                            comm_stack.enter_context(item.capture(stream=stream))
+                        with session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                             if not pool_primed:
                                 # Prime the shared graph pool with separate work, carry, and 32 MiB
                                 # stream-workspace segments so ascending stage pools reuse one work

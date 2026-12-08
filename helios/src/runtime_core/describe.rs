@@ -688,6 +688,14 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
+        "roce_communicators": bundle.roce_communicators.iter().map(|c| json!({
+            "id": c.id,
+            "members": c.members,
+            "transport": c.transport.as_ref().map(|r| json!({
+                "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
+                "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
+            })),
+        })).collect::<Vec<_>>(),
     });
     insert_rank_dynamic_metadata(
         &mut value,
@@ -1008,6 +1016,14 @@ fn payload_rank_json(
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
+        "roce_communicators": body.roce_communicators.iter().map(|c| json!({
+            "id": c.id,
+            "members": c.members,
+            "transport": c.transport.as_ref().map(|r| json!({
+                "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
+                "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
+            })),
+        })).collect::<Vec<_>>(),
         "rebuild_weights": rebuild_weights,
     });
     insert_rank_dynamic_metadata(
@@ -1354,6 +1370,7 @@ mod tests {
             events: vec![],
             roce: None,
             rebuild_weights: None,
+            roce_communicators: vec![],
         };
         let value = rank_json(
             2,

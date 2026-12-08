@@ -720,6 +720,13 @@ message BundleIndex {
   RoceTransport roce = 11;
   // Absent in cores without a prepared-weight catalog. Ignored during replay.
   RebuildWeights rebuild_weights = 12;
+  // Explicit independently owned communicators; mutually exclusive with roce.
+  repeated RoceCommunicator roce_communicators = 13;
+}
+message RoceCommunicator {
+  string id = 1;
+  repeated uint32 members = 2; // Ordered global cluster ranks.
+  RoceTransport transport = 3;
 }
 // A RoCEnante (b12x.comm.roce) transport whose kernels the rank's graphs launch. Its pinned region
 // and device counters are allocations restored at their recorded addresses and zeroed; the native

@@ -1703,6 +1703,7 @@ mod payload_tests {
             compressed_prepared_weights: None,
             external_extents: vec![],
             strided_initializers: vec![],
+            roce_communicators: vec![],
         }
     }
 

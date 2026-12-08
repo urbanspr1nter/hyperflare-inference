@@ -1023,6 +1023,17 @@ impl Fabric {
         shape: Shape,
         links: Links,
     ) -> Result<Topology> {
+        self.topology_with_max_rails(endpoints, rank, shape, links, MAX_RAILS)
+    }
+
+    pub fn topology_with_max_rails(
+        &self,
+        endpoints: &[Vec<Endpoint>],
+        rank: usize,
+        shape: Shape,
+        links: Links,
+        rail_cap: usize,
+    ) -> Result<Topology> {
         if endpoints.get(rank) != Some(&self.endpoints) || endpoints.iter().any(Vec::is_empty) {
             return Err(failure("every rank needs at least one RoCE device"));
         }
@@ -1033,7 +1044,26 @@ impl Fabric {
                 self.endpoints.len()
             )));
         }
-        let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
+        let env_cap = std::env::var("FLARE_ROCE_MAX_RAILS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(MAX_RAILS);
+        let max_rails = endpoints
+            .iter()
+            .map(Vec::len)
+            .min()
+            .unwrap()
+            .min(MAX_RAILS)
+            .min(env_cap)
+            .min(rail_cap.max(1));
+        let rails = (1..=max_rails)
+            .rev()
+            .find(|&candidate| {
+                (0..endpoints.len())
+                    .all(|r| plan_shape_routes(endpoints, r, candidate, shape, links).is_ok())
+            })
+            .unwrap_or(max_rails);
         let routes = plan_shape_routes(endpoints, rank, rails, shape, links)?;
         Ok(Topology {
             hcas: self.endpoints.iter().map(|e| e.name.clone()).collect(),

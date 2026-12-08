@@ -91,6 +91,7 @@ impl wire::RankBody {
             peers: _,
             execution: _,
             roce: _,
+            roce_communicators: _,
             prepared_weights: _,
             compressed_prepared_weights: _,
             external_extents,

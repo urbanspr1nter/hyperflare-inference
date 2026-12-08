@@ -2876,6 +2876,7 @@ mod tests {
             peers: vec![],
             execution: None,
             roce: None,
+            roce_communicators: vec![],
             prepared_weights: None,
             compressed_prepared_weights: None,
             external_extents: vec![],

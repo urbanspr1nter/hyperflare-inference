@@ -1408,8 +1408,8 @@ fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResul
         .collect()
 }
 
-fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
-    let intervals = ranges
+fn storage_intervals(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
+    ranges
         .iter()
         .map(|&(address, size)| {
             if address == 0 || size == 0 {
@@ -1422,8 +1422,11 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
                 .map(|end| (address, end))
                 .ok_or_else(|| invalid("storage range address overflow"))
         })
-        .collect::<ExportResult<_>>()?;
-    Ok(merge_ranges(intervals))
+        .collect()
+}
+
+fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
+    Ok(merge_ranges(storage_intervals(ranges)?))
 }
 
 fn prepare_allocations(
@@ -3337,9 +3340,6 @@ pub(crate) fn capture_rank(
             "external events require unique names and live handles",
         ));
     }
-    if request.transports.len() > 1 {
-        return Err(invalid("a rank exports at most one RoCE transport"));
-    }
     if request.sources && request.publisher.is_some() {
         return Err(invalid("a signed core cannot reference staged sources"));
     }
@@ -3379,7 +3379,13 @@ pub(crate) fn capture_rank(
                 .any(|&(start, end)| start <= address && address < end)
         })
         .collect();
-    let zero = storage_ranges(&clear_ranges)?;
+    // Adjacent ranges can belong to distinct CUDA host registrations. Metadata
+    // uses their union, but a driver memset must preserve each supplied boundary.
+    let zero = storage_intervals(&clear_ranges)?;
+    let cleared_bytes = merge_ranges(zero.clone())
+        .iter()
+        .map(|&(start, end)| end - start)
+        .sum::<u64>();
     for &(start, end) in &zero {
         cu!(
             &cuda,
@@ -3391,10 +3397,7 @@ pub(crate) fn capture_rank(
         )?;
     }
     cuda.synchronize()?;
-    clear_phase.finish(format!(
-        "{} bytes",
-        zero.iter().map(|&(start, end)| end - start).sum::<u64>()
-    ));
+    clear_phase.finish(format!("{cleared_bytes} bytes"));
 
     let inspect_phase = progress.phase(
         "Inspect CUDA graph functions",

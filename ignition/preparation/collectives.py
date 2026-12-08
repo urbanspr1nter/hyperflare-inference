@@ -48,7 +48,8 @@ def host_identity():
 
 
 def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, gather_bytes, core_storage=None,
-                        varlen_bytes=0, ring=False, ring_open=False, two_shot_bytes=None):
+                        varlen_bytes=0, ring=False, ring_open=False, two_shot_bytes=None,
+                        communicator_id=None, members=None):
     """Allocate RoCEnante for ranks on separate DGX Sparks: BF16 hidden reductions and logit gathers.
 
     One runtime serves every reduction and gather in rank-serial order. Reductions of up
@@ -76,8 +77,23 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         raise ValueError("RoCE capacities must occupy complete 16-byte packs")
     import torch
 
+    if (communicator_id is None) != (members is None):
+        raise ValueError("explicit RoCE communicators require both communicator_id and members")
+    registered_members = None
+    if communicator_id is not None:
+        from .roce_transport import RegisteredTransport, membership
+
+        registered_members = membership(
+            communicator_id,
+            members,
+            world=dist.get_world_size(),
+            rank=dist.get_rank(),
+            local_world=dist.get_world_size(group),
+            local_rank=dist.get_rank(group),
+        )
+    region_name = "roce" if communicator_id is None else f"roce.{communicator_id}"
     region = None if core_storage is None else (
-        lambda size: core_storage.host_allocate("roce", (size,), torch.uint8).host_view)
+        lambda size: core_storage.host_allocate(region_name, (size,), torch.uint8).host_view)
     if type(varlen_bytes) is not int or varlen_bytes < 0 or varlen_bytes % 16:
         raise ValueError("variable-length gather capacity must be a nonnegative multiple of 16 bytes")
     if two_shot_bytes is not None and (type(two_shot_bytes) is not int or two_shot_bytes <= 0 or two_shot_bytes % 16):
@@ -111,7 +127,18 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}),
                              **({} if two_shot_bytes is None else {"pipe_threshold": two_shot_bytes}))
     if core_storage is not None:
-        core_storage.transports.append(runtime)
+        if communicator_id is not None:
+            core_storage.transports.append(
+                RegisteredTransport(
+                    runtime,
+                    communicator_id,
+                    registered_members,
+                    world=dist.get_world_size(),
+                    rank=dist.get_rank(),
+                )
+            )
+        else:
+            core_storage.transports.append(runtime)
     return runtime
 
 # RoCEnante kernels poll a peer's flag about once per microsecond and give up after this many
@@ -129,18 +156,28 @@ def warmup_wait(runtime, coordinator):
 
     The wait is a RoCEnante launch argument, so the widened value applies to warmup launches
     and the value restored on exit is what capture bakes into serving graphs. Runtimes without
-    a poll limit, such as PCIe reductions, are left unchanged.
+    a poll limit, such as PCIe reductions, are left unchanged. Accepts a single runtime or a
+    sequence of runtimes.
     """
-    limit = None if runtime is None or coordinator is None or not coordinator.spans_hosts else getattr(
-        runtime, "spin_limit", None)
-    if limit is None:
+    if coordinator is None or not coordinator.spans_hosts:
         yield
         return
-    runtime.spin_limit = max(limit, WARMUP_SPIN_LIMIT)
+    runtimes = runtime if isinstance(runtime, (tuple, list)) else (runtime,)
+    saved = []
+    seen = set()
+    for item in runtimes:
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        limit = getattr(item, "spin_limit", None)
+        if limit is not None:
+            saved.append((item, limit))
+            item.spin_limit = max(limit, WARMUP_SPIN_LIMIT)
     try:
         yield
     finally:
-        runtime.spin_limit = limit
+        for item, limit in saved:
+            item.spin_limit = limit
 
 
 def _blocked_operation(state, default_ranks):

@@ -28,6 +28,7 @@ pub struct NativeModel {
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
+    roce_communicators: Vec<Vec<super::RoceCommunicator>>,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -422,6 +423,10 @@ impl NativeModel {
                 }
                 let selected_roce = descriptor.rank_roce.swap_remove(position);
                 descriptor.rank_roce = vec![selected_roce];
+                if position < descriptor.rank_roce_communicators.len() {
+                    let selected_comms = descriptor.rank_roce_communicators.swap_remove(position);
+                    descriptor.rank_roce_communicators = vec![selected_comms];
+                }
                 if let Some(bundles) = legacy_bundles.as_mut()
                     && position < bundles.len()
                 {
@@ -447,7 +452,9 @@ impl NativeModel {
             (None, None) => None,
         };
         let transports = std::mem::take(&mut descriptor.rank_roce);
+        let explicit_comms = std::mem::take(&mut descriptor.rank_roce_communicators);
         if devices.len() != transports.len()
+            || (!explicit_comms.is_empty() && devices.len() != explicit_comms.len())
             || devices.iter().collect::<HashSet<_>>().len() != devices.len()
         {
             return Err(invalid(
@@ -470,19 +477,38 @@ impl NativeModel {
             Files::validate(&files, core)?;
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
-        let roce = transports
-            .into_iter()
-            .zip(&cores)
-            .map(|(wire, core)| wire.map(|w| roce_spec(w, core)).transpose())
-            .collect::<Result<Vec<_>>>()?;
-        if roce.iter().flatten().any(|spec| {
-            cluster
-                .as_ref()
-                .is_none_or(|c| (c.world, c.rank) != (spec.world, spec.rank))
-        }) {
-            return Err(invalid(
-                "a RoCE transport requires its rank's cluster identity",
-            ));
+        let explicit_iter: Vec<Vec<protobuf::wire::RoceCommunicator>> = if explicit_comms.is_empty() {
+            vec![Vec::new(); transports.len()]
+        } else {
+            explicit_comms
+        };
+        let mut roce = Vec::with_capacity(transports.len());
+        let mut roce_communicators = Vec::with_capacity(transports.len());
+        for ((legacy_wire, explicit_wire), core) in transports.into_iter().zip(explicit_iter).zip(&cores) {
+            let normalized = super::roce_communicators::normalize(
+                legacy_wire.clone(),
+                explicit_wire,
+                cluster.as_ref(),
+            )?;
+            let mut comms = Vec::with_capacity(normalized.len());
+            for comm in normalized {
+                let wire = comm
+                    .transport
+                    .ok_or_else(|| invalid("communicator lacks transport geometry"))?;
+                let transport = roce_spec(wire, core)?;
+                comms.push(super::RoceCommunicator {
+                    id: comm.id,
+                    members: comm.members.into_iter().map(|r| r as usize).collect(),
+                    transport,
+                });
+            }
+            let legacy_spec = if legacy_wire.is_some() {
+                comms.first().map(|c| c.transport.clone())
+            } else {
+                None
+            };
+            roce.push(legacy_spec);
+            roce_communicators.push(comms);
         }
         let mut server_config = protobuf::serving_contract(
             descriptor
@@ -755,6 +781,7 @@ impl NativeModel {
             gpu_codec_cubins,
             cluster,
             roce,
+            roce_communicators,
         };
         unsafe {
             let phase = progress.phase(
@@ -1381,6 +1408,11 @@ impl NativeModel {
     pub fn roce(&self, rank: usize) -> Option<&RoceSpec> {
         self.roce.get(rank).and_then(Option::as_ref)
     }
+
+    /// The normalized RoCE communicators local rank `rank` launches (including legacy single transport).
+    pub fn roce_communicators(&self, rank: usize) -> Option<&[super::RoceCommunicator]> {
+        self.roce_communicators.get(rank).map(Vec::as_slice)
+    }
 }
 
 /// Three-phase cross-rank teardown barrier:
@@ -1640,6 +1672,7 @@ mod tests {
             copy_gate: None,
             cluster: None,
             roce: Vec::new(),
+            roce_communicators: Vec::new(),
             gpu_codec_cubins: Vec::new(),
         };
         for prefix_cache in [

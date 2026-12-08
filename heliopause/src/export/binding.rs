@@ -806,20 +806,77 @@ pub(crate) fn finish_rank(
         validate_rebuild_weights(&weights, &output.index.ranks[0].allocations)?;
         output.index.ranks[0].rebuild_weights = Some(weights);
     }
-    for transport in &request.transports {
-        if output.index.ranks[0].roce.is_some() {
-            return Err(super::invalid("a rank exports at most one RoCE transport"));
-        }
-        let transport = serde_json::json!({
-            "proxy_abi":transport["proxy_abi"],"world":transport["world_size"],"rank":transport["rank"],
-            "region_address":transport["region"]["address"],"region_bytes":transport["region"]["nbytes"],
-            "counters_address":transport["counters"]["address"],"counters_bytes":transport["counters"]["nbytes"],
-            "slot_bytes":transport["slot_bytes"],"pipe_bytes":transport["pipe_bytes"],
-            "ctrl_offset":transport["ctrl_offset"],"varlen_bytes":transport.get("varlen_bytes").cloned().unwrap_or(0.into())
-        });
-        output.index.ranks[0].roce = Some(message("RoceTransport", &transport)?);
+    let (legacy, communicators) = transport_descriptors(request)?;
+    let normalized = helios_core::runtime_core::roce_communicators::normalize(
+        legacy.clone(),
+        communicators.clone(),
+        Some(&helios_core::runtime_core::ClusterRank {
+            world: request.world_size,
+            rank: request.rank,
+            export_id: String::new(),
+        }),
+    )?;
+    let bundle = &mut output.index.ranks[0];
+    if bundle.roce.is_some() || !bundle.roce_communicators.is_empty() {
+        return Err(super::invalid("transport metadata is already bound"));
     }
+    helios_core::runtime_core::roce_communicators::validate_owned_ranges(
+        &normalized,
+        &bundle.allocations,
+    )?;
+    bundle.roce = legacy;
+    bundle.roce_communicators = communicators;
     Ok(())
+}
+
+fn transport_descriptors(
+    request: &CaptureRequest,
+) -> super::Result<(
+    Option<super::wire::RoceTransport>,
+    Vec<super::wire::RoceCommunicator>,
+)> {
+    let mut legacy = None;
+    let mut communicators = Vec::new();
+    for value in &request.transports {
+        let transport = serde_json::json!({
+            "proxy_abi":value["proxy_abi"],"world":value["world_size"],"rank":value["rank"],
+            "region_address":value["region"]["address"],"region_bytes":value["region"]["nbytes"],
+            "counters_address":value["counters"]["address"],"counters_bytes":value["counters"]["nbytes"],
+            "slot_bytes":value["slot_bytes"],"pipe_bytes":value["pipe_bytes"],
+            "ctrl_offset":value["ctrl_offset"],"varlen_bytes":value.get("varlen_bytes").cloned().unwrap_or(0.into())
+        });
+        let transport = message("RoceTransport", &transport)?;
+        match (value.get("communicator_id"), value.get("members")) {
+            (None, None) if request.transports.len() == 1 => legacy = Some(transport),
+            (Some(id), Some(members)) => {
+                let id = id
+                    .as_str()
+                    .ok_or_else(|| super::invalid("communicator ID must be a string"))?;
+                let members: Vec<u32> = serde_json::from_value(members.clone())
+                    .map_err(|error| super::invalid(format!("invalid communicator membership: {error}")))?;
+                communicators.push(super::wire::RoceCommunicator {
+                    id: id.into(),
+                    members,
+                    transport: Some(transport),
+                });
+            }
+            _ => {
+                return Err(super::invalid(
+                    "multiple transports require explicit IDs/members; legacy cannot be mixed",
+                ));
+            }
+        }
+    }
+    helios_core::runtime_core::roce_communicators::normalize(
+        legacy.clone(),
+        communicators.clone(),
+        Some(&helios_core::runtime_core::ClusterRank {
+            world: request.world_size,
+            rank: request.rank,
+            export_id: String::new(),
+        }),
+    )?;
+    Ok((legacy, communicators))
 }
 
 fn validate_rebuild_weights(

@@ -46,7 +46,9 @@ pub use persistent_worker::WorkerState;
 pub mod preparation;
 mod protection;
 mod protobuf;
+pub mod roce_communicators;
 pub use protobuf::wire;
+pub use roce_communicators::RoceCommunicator;
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
     from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,

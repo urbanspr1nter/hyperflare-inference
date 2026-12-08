@@ -2301,6 +2301,7 @@ fn push_peer(
 pub(super) struct LoadedModelDescriptor {
     pub cluster: Option<wire::Cluster>,
     pub rank_roce: Vec<Option<wire::RoceTransport>>,
+    pub rank_roce_communicators: Vec<Vec<wire::RoceCommunicator>>,
     pub peer_memory: Vec<wire::PeerMemory>,
     pub contract: Option<wire::ServingContract>,
     pub sampling_defaults: Option<wire::DefaultSamplingParameters>,
@@ -2314,10 +2315,16 @@ impl LoadedModelDescriptor {
         mut index: wire::ModelIndex,
     ) -> (Self, Vec<wire::BundleIndex>) {
         let rank_roce = index.ranks.iter_mut().map(|b| b.roce.take()).collect();
+        let rank_roce_communicators = index
+            .ranks
+            .iter_mut()
+            .map(|b| std::mem::take(&mut b.roce_communicators))
+            .collect();
         let bundles = index.ranks;
         let descriptor = Self {
             cluster: index.cluster,
             rank_roce,
+            rank_roce_communicators,
             peer_memory: index.peer_memory,
             contract: index.contract,
             sampling_defaults: index.sampling_defaults,
@@ -2423,15 +2430,18 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
     let mut peers = Vec::new();
     let mut peer_indices = BTreeMap::new();
     let mut rank_roce = Vec::new();
+    let mut rank_roce_communicators = Vec::new();
     for body in verified.ranks() {
         for peer in &body.peers {
             push_peer(&mut peers, &mut peer_indices, peer)?;
         }
         rank_roce.push(body.roce.clone());
+        rank_roce_communicators.push(body.roce_communicators.clone());
     }
     Ok(LoadedModelDescriptor {
         cluster: deployment.cluster.clone(),
         rank_roce,
+        rank_roce_communicators,
         peer_memory: peers,
         contract: deployment.contract.clone(),
         sampling_defaults: core.sampling_defaults.clone(),

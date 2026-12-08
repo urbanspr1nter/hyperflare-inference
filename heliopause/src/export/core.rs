@@ -2543,6 +2543,7 @@ fn rank_plan(
             peers,
             execution: bundle.execution.clone(),
             roce: bundle.roce.clone(),
+            roce_communicators: bundle.roce_communicators.clone(),
             prepared_weights: prepared,
             compressed_prepared_weights: None,
             external_extents,
