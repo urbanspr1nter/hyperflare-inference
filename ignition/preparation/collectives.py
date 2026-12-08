@@ -48,7 +48,7 @@ def host_identity():
 
 
 def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, gather_bytes, core_storage=None,
-                        varlen_bytes=0, ring=False, ring_open=False):
+                        varlen_bytes=0, ring=False, ring_open=False, two_shot_bytes=None):
     """Allocate RoCEnante for ranks on separate DGX Sparks: BF16 hidden reductions and logit gathers.
 
     One runtime serves every reduction and gather in rank-serial order. Reductions of up
@@ -60,6 +60,9 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
     With `core_storage`, the pinned region is core host storage at a recorded address and
     the runtime is registered for export, so a native rank can rebuild the transport over it.
     `varlen_bytes` sizes each rank's contribution to variable-length gathers; zero prepares none.
+    `two_shot_bytes` is the size from which a reduction runs two-shot; None keeps b12x's default
+    for the rank count, 1 MiB beyond four ranks. A one-shot reduction sends every rank's payload
+    to every peer, so the size from which two-shot is faster falls as ranks are added.
     """
     import flare_heliopause
     from b12x.comm import roce
@@ -77,6 +80,8 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         lambda size: core_storage.host_allocate("roce", (size,), torch.uint8).host_view)
     if type(varlen_bytes) is not int or varlen_bytes < 0 or varlen_bytes % 16:
         raise ValueError("variable-length gather capacity must be a nonnegative multiple of 16 bytes")
+    if two_shot_bytes is not None and (type(two_shot_bytes) is not int or two_shot_bytes <= 0 or two_shot_bytes % 16):
+        raise ValueError("the two-shot threshold must be a positive multiple of 16 bytes")
     # Each host uses the HCAs and per-device GID indices native serving discovers for it.
     import inspect
 
@@ -103,7 +108,8 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                              pipe_bytes=pipe_bytes, region_allocator=region,
                              **gid_kwargs,
                              ring=ring, **({"ring_open": True} if ring_open else {}),
-                             **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
+                             **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}),
+                             **({} if two_shot_bytes is None else {"pipe_threshold": two_shot_bytes}))
     if core_storage is not None:
         core_storage.transports.append(runtime)
     return runtime

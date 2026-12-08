@@ -141,3 +141,31 @@ def test_create_roce_runtime_forwards_per_hca_gids_and_rejects_silent_mixed_fall
         gather_bytes=128,
     )
     assert recorded["legacy_gid_index"] == 5
+
+
+def test_create_roce_runtime_forwards_the_two_shot_threshold(monkeypatch):
+    import sys
+
+    from ignition.preparation import collectives
+
+    recorded = []
+
+    class _AllReduce:
+        def __init__(self, **kwargs):
+            recorded.append(kwargs)
+
+    fake_heliopause = SimpleNamespace(roce_devices=lambda: [("roce0", 3)], roce_gid_index=lambda: 3)
+    fake_roce_pkg = SimpleNamespace(AllReduce=_AllReduce)
+    monkeypatch.setitem(sys.modules, "flare_heliopause", fake_heliopause)
+    monkeypatch.setitem(sys.modules, "b12x.comm", SimpleNamespace(roce=fake_roce_pkg))
+    monkeypatch.setitem(sys.modules, "b12x.comm.roce", fake_roce_pkg)
+    sizes = dict(group=None, device="cpu", max_tokens=16, pipe_tokens=16, hidden_size=128, gather_bytes=128)
+
+    # Without a threshold the runtime keeps its own default for the rank count.
+    collectives.create_roce_runtime(**sizes)
+    assert "pipe_threshold" not in recorded[-1]
+    collectives.create_roce_runtime(**sizes, two_shot_bytes=32768)
+    assert recorded[-1]["pipe_threshold"] == 32768
+    for invalid in (0, -16, 24, 32768.0):
+        with pytest.raises(ValueError, match="two-shot threshold"):
+            collectives.create_roce_runtime(**sizes, two_shot_bytes=invalid)
