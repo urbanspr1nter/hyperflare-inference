@@ -419,8 +419,10 @@ preparation instead of retrying through management.
 Admission metadata and coordination use the rendezvous connection.
 Export retains the authenticated fabric channels after checkpoint reads drain:
 peers send missing prepared payload files back through the same direct connections
-or ring hops and rails. Rank zero receives from all peers concurrently, with one file per stream
-and bounded 4 MiB frames. Each received file is hashed and published atomically.
+or ring hops and rails. Rank zero receives three peers at a time, with one file per stream
+and bounded 4 MiB frames. A peer's export manifest lists every span of its weights, hundreds of
+megabytes for a sixteen-rank model, and rank zero holds it only while it receives that peer; the
+other peers wait with theirs unsent. Each received file is hashed and published atomically.
 On failure, sibling connections are aborted and workers are joined; incomplete
 files are never published. Export manifests and cache requests use the
 rendezvous connection.

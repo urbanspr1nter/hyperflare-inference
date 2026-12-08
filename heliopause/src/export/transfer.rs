@@ -27,6 +27,10 @@ const BLOCK_BYTES: usize = super::io::BLOCK / 2;
 const METADATA_BYTES: usize = 256 << 20;
 const PROTOCOL: u32 = 2;
 const EXPORT_IDLE_TIMEOUT_MS: i32 = 2 * 60 * 60 * 1000;
+/// Ranks the coordinator receives at once. A rank's manifest carries its weight span map, hundreds
+/// of megabytes for a sixteen-rank model, from admission until its sources are written, and the
+/// coordinator still holds its own prepared model while it receives.
+const RECEIVE_RANKS: usize = 3;
 
 #[derive(Clone, Copy)]
 enum FileDirection {
@@ -703,6 +707,39 @@ pub(crate) struct ReceiveOutput {
     pub stats: Value,
 }
 
+/// Counting gate over rank receives; a slot returns when its guard drops.
+struct RankSlots {
+    free: Mutex<usize>,
+    returned: Condvar,
+}
+
+impl RankSlots {
+    fn new(count: usize) -> Self {
+        Self {
+            free: Mutex::new(count),
+            returned: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> RankSlot<'_> {
+        let mut free = self.free.lock().unwrap();
+        while *free == 0 {
+            free = self.returned.wait(free).unwrap();
+        }
+        *free -= 1;
+        RankSlot(self)
+    }
+}
+
+struct RankSlot<'a>(&'a RankSlots);
+
+impl Drop for RankSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap() += 1;
+        self.0.returned.notify_one();
+    }
+}
+
 struct ReceiveProgress {
     phase: helios_core::startup::Phase,
     bytes: Mutex<u64>,
@@ -1166,6 +1203,8 @@ pub(crate) fn receive_ranks(
         })
         .collect();
     let failure = Mutex::new(None);
+    // A peer waits with its manifest unsent until its rank has a slot.
+    let slots = RankSlots::new(RECEIVE_RANKS);
     let outputs = std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .into_iter()
@@ -1174,7 +1213,9 @@ pub(crate) fn receive_ranks(
                 let abort = &abort;
                 let budget = &budget;
                 let aggregate = &aggregate;
+                let slots = &slots;
                 scope.spawn(move || {
+                    let _slot = slots.acquire();
                     match receive_rank(
                         request, control, channels, cache, no_weights, budget, aggregate,
                     ) {
@@ -1781,6 +1822,25 @@ mod tests {
         assert_eq!(received.channels[0].received, 20);
         assert_eq!(received.channels[0].sent, 18);
         assert!(directory.0.join("rank.json").exists());
+    }
+    #[test]
+    fn rank_slots_admit_no_more_ranks_than_their_count() {
+        let slots = RankSlots::new(3);
+        let active = AtomicU64::new(0);
+        let most = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    let _slot = slots.acquire();
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 3);
+        assert_eq!(*slots.free.lock().unwrap(), 3);
     }
     #[test]
     fn rank_export_waits_for_control_preparation() {
