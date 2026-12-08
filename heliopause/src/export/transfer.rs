@@ -735,6 +735,12 @@ struct RankSlot<'a>(&'a RankSlots);
 
 impl Drop for RankSlot<'_> {
     fn drop(&mut self) {
+        // The rank's manifest is freed by now, in the arena of a thread that is about to exit.
+        // Return that memory to the system before the next rank is admitted.
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
         *self.0.free.lock().unwrap() += 1;
         self.0.returned.notify_one();
     }
