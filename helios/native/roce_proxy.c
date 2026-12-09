@@ -212,6 +212,14 @@ _Static_assert((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1u)) == 0,
 #define HAIRPIN_MAX_INFLIGHT_SEGS 2u
 _Static_assert(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS,
                "hairpin pacing cap must fit within local origin reserve limit");
+// Bounce buffer for small pipelined AG/RS buffers: copying small payloads (<= 512 KiB) into a
+// 2-slot registered host buffer decouples NIC DMA from `pipe_send`, letting `pipe_op_release`
+// publish CTRL_PIPE_DONE without stalling the GPU on RDMA send ACKs.
+#define ROCE_BOUNCE_SLOTS 2
+#define ROCE_BOUNCE_MAX_BYTES (512u * 1024u)
+#define WR_TAG_BOUNCE0 (UINT64_C(1) << 49)
+#define WR_TAG_BOUNCE1 (UINT64_C(1) << 50)
+#define WR_TAG_PIPE_SEND (UINT64_C(1) << 51)
 // run_pipe_op phase mask: reduce-scatter chunks, all-gather chunks.
 #define PIPE_PHASE_RS 1u
 #define PIPE_PHASE_AG 2u
@@ -281,6 +289,7 @@ typedef struct {
   struct ibv_context* ctx;
   struct ibv_pd* pd;
   struct ibv_mr* mr;
+  struct ibv_mr* bounce_mr;
   struct ibv_cq* cq;
   struct ibv_qp* qp[ROCE_MAX_PEERS][ROCE_MAX_LANES];
   uint32_t outstanding[ROCE_MAX_PEERS][ROCE_MAX_LANES];
@@ -375,6 +384,12 @@ typedef struct {
   int8_t peer_order[ROCE_MAX_PEERS];
   int8_t intra_peers[ROCE_MAX_PEERS];
   int n_intra;
+  // Small-shard AG bounce buffer for early CTRL_PIPE_DONE on decode two-shot / gather_shards.
+  uint8_t* ag_bounce;
+  uint32_t bounce_inflight[ROCE_BOUNCE_SLOTS];
+  uint32_t pipe_send_inflight;
+  uint64_t cur_wr_tag;
+  int ag_bounce_enabled;
   // Optional per-kind timing telemetry (B12X_ROCE_STATS=1, zero overhead when off).
   int stats_enabled;
   uint64_t stats_burst_start_ns;
@@ -766,6 +781,15 @@ static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
     set_err(c, "ibv_reg_mr(pinned region)", errno);
     return -1;
   }
+  if (c->ag_bounce != NULL) {
+    hca->bounce_mr = ibv_reg_mr(hca->pd, c->ag_bounce,
+                                (size_t)ROCE_BOUNCE_SLOTS * ROCE_BOUNCE_MAX_BYTES,
+                                IBV_ACCESS_LOCAL_WRITE);
+    if (hca->bounce_mr == NULL) {
+      set_err(c, "ibv_reg_mr(ag_bounce)", errno);
+      return -1;
+    }
+  }
   hca->cq = ibv_create_cq(hca->ctx, ROCE_SEND_DEPTH * ROCE_MAX_PEERS * c->n_lane, NULL, NULL, 0);
   if (hca->cq == NULL) {
     set_err(c, "ibv_create_cq", errno);
@@ -877,6 +901,17 @@ roce_ctx_t* roce_create_with_gids(int world, int rank, const char* const* hca_na
   c->switch_relay_min_bytes =
       (uint32_t)(parse_env_u64("B12X_ROCE_SWITCH_RELAY_MIN_KB", 512) * 1024u);
   c->stats_enabled = (int)parse_env_u64("B12X_ROCE_STATS", 0);
+  c->ag_bounce_enabled = (parse_env_u64("B12X_ROCE_AG_BOUNCE", 1) != 0) ? 1 : 0;
+  if (c->ag_bounce_enabled && c->pipe_bytes > 0) {
+    void* bounce_mem = NULL;
+    int brc = posix_memalign(&bounce_mem, 4096, (size_t)ROCE_BOUNCE_SLOTS * ROCE_BOUNCE_MAX_BYTES);
+    if (brc == 0 && bounce_mem != NULL) {
+      memset(bounce_mem, 0, (size_t)ROCE_BOUNCE_SLOTS * ROCE_BOUNCE_MAX_BYTES);
+      c->ag_bounce = (uint8_t*)bounce_mem;
+    } else {
+      c->ag_bounce_enabled = 0;
+    }
+  }
   for (int p = 0; p < ROCE_MAX_PEERS; p++) {
     c->switch_twin[p] = -1;
   }
@@ -1210,6 +1245,13 @@ static int drain_cq(roce_ctx_t* c, int h) {
       if (was_cross) {
         c->cross_inflight_bytes -= done_bytes;
       }
+      if (wc[i].wr_id & WR_TAG_PIPE_SEND) {
+        c->pipe_send_inflight -= 1;
+      } else if (wc[i].wr_id & WR_TAG_BOUNCE0) {
+        c->bounce_inflight[0] -= 1;
+      } else if (wc[i].wr_id & WR_TAG_BOUNCE1) {
+        c->bounce_inflight[1] -= 1;
+      }
     }
     if (relayed && ring_complete(c, src, rail, slot) != 0) return -1;
   }
@@ -1529,15 +1571,16 @@ static int ring_post(roce_ctx_t* c, int target, const uint8_t* send, uint64_t of
 // peer `p` on `lane`. When `with_flag` is non-zero, chains the inline 4-byte
 // readiness `seq` write (signaled when `flag_signaled` is non-zero) onto the
 // data write; otherwise signals the data write directly.
-static int post_rail_wr(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
-                        const uint8_t* local_buf, uint64_t remote_addr, uint32_t bytes,
-                        uint64_t flag_off, uint32_t seq, int with_flag, int flag_signaled,
-                        const char* op_name) {
+static int post_rail_wr_lkey(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
+                             const uint8_t* local_buf, uint32_t local_lkey, uint64_t wr_tag,
+                             uint64_t remote_addr, uint32_t bytes, uint64_t flag_off, uint32_t seq,
+                             int with_flag, int flag_signaled, const char* op_name) {
   int signaled = (!with_flag || flag_signaled);
   int is_cross = c->peer_is_cross[p] ? 1 : 0;
   uint64_t wr_id = (uint64_t)p | ((uint64_t)lane << 8) |
                    ((uint64_t)(signaled ? bytes : 0u) << 16) |
-                   ((signaled && is_cross) ? (UINT64_C(1) << 48) : 0u);
+                   ((signaled && is_cross) ? (UINT64_C(1) << 48) : 0u) |
+                   (signaled ? wr_tag : 0u);
   uint32_t seq_copy = seq;
   struct ibv_sge flag_sge = {
       .addr = (uint64_t)(uintptr_t)&seq_copy,
@@ -1561,7 +1604,7 @@ static int post_rail_wr(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
     data_sge = (struct ibv_sge){
         .addr = (uint64_t)(uintptr_t)local_buf,
         .length = bytes,
-        .lkey = hca->mr->lkey,
+        .lkey = local_lkey,
     };
     memset(&data_wr, 0, sizeof(data_wr));
     data_wr.wr_id = wr_id;
@@ -1596,9 +1639,24 @@ static int post_rail_wr(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
     if (is_cross) {
       c->cross_inflight_bytes += bytes;
     }
+    if (wr_tag & WR_TAG_PIPE_SEND) {
+      c->pipe_send_inflight += 1;
+    } else if (wr_tag & WR_TAG_BOUNCE0) {
+      c->bounce_inflight[0] += 1;
+    } else if (wr_tag & WR_TAG_BOUNCE1) {
+      c->bounce_inflight[1] += 1;
+    }
   }
   hca->bytes_posted += bytes;
   return 0;
+}
+
+static int post_rail_wr(roce_ctx_t* c, roce_hca_t* hca, int p, int k, int lane,
+                        const uint8_t* local_buf, uint64_t remote_addr, uint32_t bytes,
+                        uint64_t flag_off, uint32_t seq, int with_flag, int flag_signaled,
+                        const char* op_name) {
+  return post_rail_wr_lkey(c, hca, p, k, lane, local_buf, hca->mr->lkey, c->cur_wr_tag, remote_addr,
+                           bytes, flag_off, seq, with_flag, flag_signaled, op_name);
 }
 
 // Bound total (and cross-switch) in-flight RDMA WRITE bytes on switched fabrics
@@ -2300,9 +2358,146 @@ static int credits_arrived(const roce_ctx_t* c, uint32_t seq) {
   return 1;
 }
 
-// Release pipe_send: wait until every posted write completed, so the NIC no longer reads the
-// buffer the next op will overwrite, then publish CTRL_PIPE_DONE.
-static int pipe_op_release(roce_ctx_t* c, uint32_t seq, const char* what) {
+static int wait_bounce_slot(roce_ctx_t* c, uint32_t seq, uint32_t slot) {
+  volatile uint32_t* ctrl = (volatile uint32_t*)(c->region + c->ctrl_off);
+  while (c->bounce_inflight[slot] > 0) {
+    if (drain_all(c) != 0) return -1;
+    if (__atomic_load_n(&ctrl[CTRL_ERROR], __ATOMIC_ACQUIRE) != 0) {
+      snprintf(c->err, sizeof(c->err), "bounce op %u abandoned: kernel timed out", seq);
+      return -1;
+    }
+    if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
+      snprintf(c->err, sizeof(c->err), "RoCE proxy stopped waiting for bounce slot %u", slot);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+// Copy one chunk of our AG shard (or full small RS payload) into ag_bounce[seq & 1] and post
+// from the bounce MR so pipe_send is no longer referenced and CTRL_PIPE_DONE can publish early.
+static int post_pipe_ag_bounced(roce_ctx_t* c, uint32_t seq, uint32_t chunk, uint32_t total,
+                                uint32_t chunk_packs) {
+  uint32_t slot = seq & 1u;
+  uint64_t wr_tag = slot ? WR_TAG_BOUNCE1 : WR_TAG_BOUNCE0;
+  if (chunk == 0 && wait_bounce_slot(c, seq, slot) != 0) return -1;
+  uint32_t first = shard_start(c, total, c->rank);
+  uint32_t end = shard_start(c, total, c->rank + 1);
+  uint64_t lo = (uint64_t)first + (uint64_t)chunk * chunk_packs;
+  uint64_t hi = lo + chunk_packs;
+  if (lo > end) lo = end;
+  if (hi > end) hi = end;
+  uint32_t packs = (uint32_t)(hi - lo);
+  uint64_t rel_off = (lo - first) * 16u;
+  uint32_t chunk_bytes = packs * 16u;
+  uint8_t* bounce = c->ag_bounce + (size_t)slot * ROCE_BOUNCE_MAX_BYTES + rel_off;
+  if (chunk_bytes > 0) {
+    memcpy(bounce, c->region + c->pipe_send_off + lo * 16u, chunk_bytes);
+  }
+  uint64_t remote_off = c->pipe_recv_off + ((uint64_t)c->rank * 2 + 1u) * c->shard_cap + rel_off;
+  uint64_t flag_off = c->pipe_flag_off +
+                      ((((uint64_t)c->world + (uint64_t)c->rank) * ROCE_MAX_CHUNKS + chunk) *
+                       (uint64_t)c->n_rail) *
+                          ROCE_FLAG_STRIDE;
+  int lane = c->pace_single_lane ? 0 : (int)(chunk % (uint32_t)c->n_lane);
+  for (int step = 0; step < c->world - 1; step++) {
+    int p = (int)c->peer_order[step];
+    int is_cross = c->peer_is_cross[p] ? 1 : 0;
+    uint32_t pack_offset = 0;
+    for (int k = 0; k < c->n_rail; k++) {
+      int h = c->rail_hca[p][k];
+      roce_hca_t* hca = &c->hca[h];
+      uint32_t stripe_packs = rail_stripe_packs(packs, k, c->n_rail);
+      uint32_t stripe_bytes = stripe_packs * 16u;
+      uint64_t byte_offset = (uint64_t)pack_offset * 16u;
+      if (stripe_bytes == 0) {
+        if (reserve(c, h, p, lane) != 0) return -1;
+        if (post_rail_wr_lkey(c, hca, p, k, lane, bounce, hca->bounce_mr->lkey, wr_tag,
+                              c->peer_addr[p] + remote_off, 0, flag_off, seq, 1, 1,
+                              "ibv_post_send(ag_bounce)") != 0) {
+          return -1;
+        }
+      } else {
+        uint32_t posted = 0;
+        while (posted < stripe_bytes) {
+          uint32_t rem = stripe_bytes - posted;
+          uint32_t seg =
+              (c->pace_window_bytes > 0 && rem > c->pace_seg_bytes) ? c->pace_seg_bytes : rem;
+          int last = (posted + seg == stripe_bytes);
+          if (c->pace_window_bytes > 0 && wait_pace_budget(c, is_cross, seg) != 0) return -1;
+          if (reserve(c, h, p, lane) != 0) return -1;
+          if (post_rail_wr_lkey(c, hca, p, k, lane, bounce + byte_offset + posted,
+                                hca->bounce_mr->lkey, wr_tag,
+                                c->peer_addr[p] + remote_off + byte_offset + posted, seg, flag_off,
+                                seq, last, 1, "ibv_post_send(ag_bounce)") != 0) {
+            return -1;
+          }
+          posted += seg;
+        }
+      }
+      pack_offset += stripe_packs;
+    }
+  }
+  return 0;
+}
+
+static int post_pipe_rs_bounced(roce_ctx_t* c, uint32_t seq, uint32_t total, uint32_t nbytes) {
+  uint32_t slot = seq & 1u;
+  uint64_t wr_tag = slot ? WR_TAG_BOUNCE1 : WR_TAG_BOUNCE0;
+  if (wait_bounce_slot(c, seq, slot) != 0) return -1;
+  uint8_t* bounce_base = c->ag_bounce + (size_t)slot * ROCE_BOUNCE_MAX_BYTES;
+  memcpy(bounce_base, c->region + c->pipe_send_off, nbytes);
+  uint64_t remote_off = c->pipe_recv_off + ((uint64_t)c->rank * 2) * c->shard_cap;
+  uint64_t flag_off = c->pipe_flag_off +
+                      (((uint64_t)c->rank * ROCE_MAX_CHUNKS) * (uint64_t)c->n_rail) *
+                          ROCE_FLAG_STRIDE;
+  for (int step = 0; step < c->world - 1; step++) {
+    int p = (int)c->peer_order[step];
+    int is_cross = c->peer_is_cross[p] ? 1 : 0;
+    uint32_t first = shard_start(c, total, p);
+    uint32_t end = shard_start(c, total, p + 1);
+    uint32_t packs = end - first;
+    uint8_t* src = bounce_base + (uint64_t)first * 16u;
+    uint32_t pack_offset = 0;
+    for (int k = 0; k < c->n_rail; k++) {
+      int h = c->rail_hca[p][k];
+      roce_hca_t* hca = &c->hca[h];
+      uint32_t stripe_packs = rail_stripe_packs(packs, k, c->n_rail);
+      uint32_t stripe_bytes = stripe_packs * 16u;
+      uint64_t byte_offset = (uint64_t)pack_offset * 16u;
+      if (stripe_bytes == 0) {
+        if (reserve(c, h, p, 0) != 0) return -1;
+        if (post_rail_wr_lkey(c, hca, p, k, 0, src, hca->bounce_mr->lkey, wr_tag,
+                              c->peer_addr[p] + remote_off, 0, flag_off, seq, 1, 1,
+                              "ibv_post_send(rs_bounce)") != 0) {
+          return -1;
+        }
+      } else {
+        uint32_t posted = 0;
+        while (posted < stripe_bytes) {
+          uint32_t rem = stripe_bytes - posted;
+          uint32_t seg =
+              (c->pace_window_bytes > 0 && rem > c->pace_seg_bytes) ? c->pace_seg_bytes : rem;
+          int last = (posted + seg == stripe_bytes);
+          if (c->pace_window_bytes > 0 && wait_pace_budget(c, is_cross, seg) != 0) return -1;
+          if (reserve(c, h, p, 0) != 0) return -1;
+          if (post_rail_wr_lkey(c, hca, p, k, 0, src + byte_offset + posted, hca->bounce_mr->lkey,
+                                wr_tag, c->peer_addr[p] + remote_off + byte_offset + posted, seg,
+                                flag_off, seq, last, 1, "ibv_post_send(rs_bounce)") != 0) {
+            return -1;
+          }
+          posted += seg;
+        }
+      }
+      pack_offset += stripe_packs;
+    }
+  }
+  return 0;
+}
+
+// Release pipe_send: wait until every posted write referencing pipe_send completed, so the NIC
+// no longer reads the buffer the next op will overwrite, then publish CTRL_PIPE_DONE.
+static int pipe_op_release(roce_ctx_t* c, uint32_t seq, const char* what, int fast_release) {
   volatile uint32_t* ctrl = (volatile uint32_t*)(c->region + c->ctrl_off);
   c->ops_posted += 1;
   for (;;) {
@@ -2310,10 +2505,14 @@ static int pipe_op_release(roce_ctx_t* c, uint32_t seq, const char* what) {
       return -1;
     }
     uint32_t pending = 0;
-    for (int h = 0; h < c->n_hca; h++) {
-      for (int p = 0; p < c->world; p++) {
-        for (int l = 0; l < c->n_lane; l++) {
-          pending += c->hca[h].outstanding[p][l];
+    if (fast_release) {
+      pending = c->pipe_send_inflight;
+    } else {
+      for (int h = 0; h < c->n_hca; h++) {
+        for (int p = 0; p < c->world; p++) {
+          for (int l = 0; l < c->n_lane; l++) {
+            pending += c->hca[h].outstanding[p][l];
+          }
         }
       }
     }
@@ -2372,6 +2571,13 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t kind, uint32_t nbyt
       forwarding++;
     }
   }
+  uint32_t own_ag_bytes = (shard_start(c, total, c->rank + 1) - shard_start(c, total, c->rank)) * 16u;
+  int fast_release = c->ag_bounce_enabled && c->ag_bounce != NULL && c->ring == NULL &&
+                     !c->hairpin_pacing && !c->relay && !use_switch_relay;
+  int use_ag_bounce =
+      fast_release && (phases & PIPE_PHASE_AG) != 0 && own_ag_bytes <= ROCE_BOUNCE_MAX_BYTES;
+  int use_rs_bounce =
+      fast_release && phases == PIPE_PHASE_RS && chunks == 1 && nbytes <= ROCE_BOUNCE_MAX_BYTES;
   uint64_t idle = 0;
   while (rs < chunks || ag < chunks || fwd_twin < chunks || forwarding > 0) {
     int posted = 0;
@@ -2380,7 +2586,15 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t kind, uint32_t nbyt
     }
     if (rs < chunks && !(credit & CREDIT_RS) &&
         __atomic_load_n(&ctrl[CTRL_READY_RS + rs], __ATOMIC_ACQUIRE) == seq) {
-      if (post_pipe_chunk(c, seq, 0, rs, total, chunk_packs) != 0) {
+      int rc;
+      if (use_rs_bounce) {
+        rc = post_pipe_rs_bounced(c, seq, total, nbytes);
+      } else {
+        c->cur_wr_tag = fast_release ? WR_TAG_PIPE_SEND : 0u;
+        rc = post_pipe_chunk(c, seq, 0, rs, total, chunk_packs);
+        c->cur_wr_tag = 0u;
+      }
+      if (rc != 0) {
         return -1;
       }
       rs++;
@@ -2400,8 +2614,16 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t kind, uint32_t nbyt
     }
     if (ag_allowed && ag < chunks && !(credit & CREDIT_AG) &&
         __atomic_load_n(&ctrl[CTRL_READY_AG + ag], __ATOMIC_ACQUIRE) == seq) {
-      int rc = use_switch_relay ? post_pipe_chunk_switch_relayed(c, seq, ag, total, chunk_packs, twin)
-                                : post_pipe_chunk(c, seq, 1, ag, total, chunk_packs);
+      int rc;
+      if (use_ag_bounce) {
+        rc = post_pipe_ag_bounced(c, seq, ag, total, chunk_packs);
+      } else if (use_switch_relay) {
+        rc = post_pipe_chunk_switch_relayed(c, seq, ag, total, chunk_packs, twin);
+      } else {
+        c->cur_wr_tag = fast_release ? WR_TAG_PIPE_SEND : 0u;
+        rc = post_pipe_chunk(c, seq, 1, ag, total, chunk_packs);
+        c->cur_wr_tag = 0u;
+      }
       if (rc != 0) {
         return -1;
       }
@@ -2426,7 +2648,7 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t kind, uint32_t nbyt
       idle = 0;
       continue;
     }
-    if (++idle % 64 == 0) {
+    if (++idle % (c->pipe_send_inflight > 0 ? 16 : 64) == 0) {
       if (drain_all(c) != 0) {
         return -1;
       }
@@ -2443,7 +2665,7 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t kind, uint32_t nbyt
     }
   }
   uint64_t t_ag_end = c->stats_enabled ? now_ns() : 0;
-  int rel_rc = pipe_op_release(c, seq, "two-shot");
+  int rel_rc = pipe_op_release(c, seq, "two-shot", fast_release);
   if (c->stats_enabled && kind < 10) {
     uint64_t t_rel_end = now_ns();
     if (phases & PIPE_PHASE_RS) {
@@ -2640,7 +2862,7 @@ static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint3
       }
     }
   }
-  return pipe_op_release(c, seq, "ring_bidir");
+  return pipe_op_release(c, seq, "ring_bidir", 0);
 }
 
 // Run variable-length all-gather op seq: post each chunk of our contribution, from our row of
@@ -3014,6 +3236,9 @@ void roce_destroy(roce_ctx_t* c) {
     if (hca->mr != NULL) {
       ibv_dereg_mr(hca->mr);
     }
+    if (hca->bounce_mr != NULL) {
+      ibv_dereg_mr(hca->bounce_mr);
+    }
     if (c->ring_mr[h] != NULL) ibv_dereg_mr(c->ring_mr[h]);
     if (hca->pd != NULL) {
       ibv_dealloc_pd(hca->pd);
@@ -3022,6 +3247,7 @@ void roce_destroy(roce_ctx_t* c) {
       ibv_close_device(hca->ctx);
     }
   }
+  free(c->ag_bounce);
   free(c->ring);
   free(c);
 }
