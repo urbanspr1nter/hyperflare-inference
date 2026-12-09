@@ -602,6 +602,26 @@ Inspect rank output and `journalctl --user -u flare-agent` before restarting a
 failed group. A collective failure invalidates the serving run; the agent does
 not retry it automatically.
 
+## Two-switch RoCE tuning and hybrid DCP communicators
+
+When sixteen hosts span two switches bridged by an uplink (such as 2×8 DGX Sparks over a 1×400G
+inter-switch link), `roce_proxy.c` and `roce_communicators.rs` provide:
+
+- **Multi-communicator hybrid DCP (`--dcp-size 8` at `TP16`):** `tp16` carries tensor-parallel
+  reductions and gathers across all 16 ranks while two switch-local communicators (`dcp8-0` for
+  ranks 0..7 and `dcp8-8` for ranks 8..15) carry all DSA context collectives without crossing the
+  inter-switch uplink. Each communicator selects rails independently from mutually-routable subnets;
+  `FLARE_ROCE_COMM_MAX_RAILS` (e.g. `dcp8-0=1`) optionally overrides rails per communicator.
+- **2-switch balanced pacing (`roce_proxy.c`):** Bounds aggregate and cross-switch in-flight RDMA
+  bytes (`B12X_ROCE_PACE_WINDOW_KB`, default `768`; `B12X_ROCE_PACE_CROSS_KB`, default `256`;
+  `B12X_ROCE_PACE_SEG_KB`, default `64`) with a Latin-square peer bijection to prevent uplink
+  incast pauses.
+- **Decode bounce fast-release (`B12X_ROCE_AG_BOUNCE`, default `1`):** Stages small (`<= 512 KiB`)
+  all-gather and reduce-scatter shards in a 2-slot registered host bounce buffer so `CTRL_PIPE_DONE`
+  releases the GPU immediately instead of waiting for remote RDMA write completions.
+- **Opt-in proxy telemetry (`B12X_ROCE_STATS=1`, default `0`):** Logs per-collective-kind proxy
+  phase timings (`rs`, `ag`, `rel`) when enabled; zero overhead when off.
+
 ## Experimental rings
 
 `--roce-ring` connects neighbors in selected rank order and uses native CPU relays
