@@ -375,10 +375,83 @@ typedef struct {
   int8_t peer_order[ROCE_MAX_PEERS];
   int8_t intra_peers[ROCE_MAX_PEERS];
   int n_intra;
+  // Optional per-kind timing telemetry (B12X_ROCE_STATS=1, zero overhead when off).
+  int stats_enabled;
+  uint64_t stats_burst_start_ns;
+  uint64_t stats_last_op_end_ns;
+  uint64_t stats_burst_ops;
+  struct {
+    uint64_t count;
+    uint64_t bytes;
+    uint64_t total_ns;
+    uint64_t rs_ns;
+    uint64_t ag_ns;
+    uint64_t rel_ns;
+  } kind_stats[10];
   char err[512];
 } roce_ctx_t;
 
 static _Atomic uint64_t g_proc_inflight_bytes = 0;
+
+static inline uint64_t now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static const char* kind_name(uint32_t k) {
+  switch (k) {
+    case KIND_ONESHOT: return "oneshot";
+    case KIND_TWOSHOT: return "twoshot";
+    case KIND_VARLEN: return "varlen";
+    case KIND_REDUCE_SCATTER: return "rs";
+    case KIND_GATHER_SHARDS: return "gather";
+    case KIND_RING2_STEP1: return "ring2_1";
+    case KIND_RING2_STEP2: return "ring2_2";
+    case KIND_RING_RS: return "ring_rs";
+    case KIND_RING_AG: return "ring_ag";
+    case KIND_RING_RSAG: return "ring_rsag";
+    default: return "unknown";
+  }
+}
+
+static void flush_stats(roce_ctx_t* c) {
+  if (!c->stats_enabled || c->stats_burst_ops == 0) {
+    return;
+  }
+  if (c->rank == 0 || c->stats_enabled >= 2) {
+    uint64_t wall_ns = (c->stats_last_op_end_ns > c->stats_burst_start_ns)
+                           ? (c->stats_last_op_end_ns - c->stats_burst_start_ns)
+                           : 0;
+    uint64_t active_ns = 0;
+    for (int k = 0; k < 10; k++) {
+      active_ns += c->kind_stats[k].total_ns;
+    }
+    uint64_t gap_ns = (wall_ns > active_ns) ? (wall_ns - active_ns) : 0;
+    fprintf(stderr,
+            "[ROCE_STATS w=%d r=%d rail=%d] ops=%llu wall=%.1fms proxy=%.1fms gap=%.1fms\n",
+            c->world, c->rank, c->n_rail, (unsigned long long)c->stats_burst_ops,
+            (double)wall_ns / 1e6, (double)active_ns / 1e6, (double)gap_ns / 1e6);
+    for (int k = 0; k < 10; k++) {
+      if (c->kind_stats[k].count == 0) continue;
+      double tot_ms = (double)c->kind_stats[k].total_ns / 1e6;
+      double rs_ms = (double)c->kind_stats[k].rs_ns / 1e6;
+      double ag_ms = (double)c->kind_stats[k].ag_ns / 1e6;
+      double rel_ms = (double)c->kind_stats[k].rel_ns / 1e6;
+      double avg_us = (double)c->kind_stats[k].total_ns / 1e3 / (double)c->kind_stats[k].count;
+      double mb = (double)c->kind_stats[k].bytes / (1024.0 * 1024.0);
+      fprintf(stderr,
+              "  %-8s n=%5llu MB=%8.1f tot=%7.1fms (rs=%6.1f ag=%6.1f rel=%5.1f) avg=%7.1fus\n",
+              kind_name((uint32_t)k), (unsigned long long)c->kind_stats[k].count, mb, tot_ms,
+              rs_ms, ag_ms, rel_ms, avg_us);
+    }
+    fflush(stderr);
+  }
+  c->stats_burst_ops = 0;
+  c->stats_burst_start_ns = 0;
+  c->stats_last_op_end_ns = 0;
+  memset(c->kind_stats, 0, sizeof(c->kind_stats));
+}
 
 static uint64_t parse_env_u64(const char* name, uint64_t def) {
   const char* raw = getenv(name);
@@ -803,6 +876,7 @@ roce_ctx_t* roce_create_with_gids(int world, int rank, const char* const* hca_na
   c->pace_single_lane = (parse_env_u64("B12X_ROCE_PACE_SINGLE_LANE", 0) != 0) ? 1 : 0;
   c->switch_relay_min_bytes =
       (uint32_t)(parse_env_u64("B12X_ROCE_SWITCH_RELAY_MIN_KB", 512) * 1024u);
+  c->stats_enabled = (int)parse_env_u64("B12X_ROCE_STATS", 0);
   for (int p = 0; p < ROCE_MAX_PEERS; p++) {
     c->switch_twin[p] = -1;
   }
@@ -2265,8 +2339,8 @@ static int pipe_op_release(roce_ctx_t* c, uint32_t seq, const char* what) {
 // chunk once the kernel staged it and each all-gather chunk once the kernel
 // reduced (or, for a shard gather, staged) it.  With the relay, also forward each relayed source's
 // all-gather chunk as it arrives.
-static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t chunk_packs,
-                       uint32_t chunks, uint32_t phases, uint32_t credit) {
+static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t kind, uint32_t nbytes,
+                       uint32_t chunk_packs, uint32_t chunks, uint32_t phases, uint32_t credit) {
   volatile uint32_t* ctrl = (volatile uint32_t*)(c->region + c->ctrl_off);
   uint32_t total = nbytes / 16;
   uint32_t widest = (total + (uint32_t)c->world - 1) / (uint32_t)c->world;
@@ -2277,6 +2351,8 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
              nbytes, chunks, chunk_packs, c->pipe_bytes);
     return -1;
   }
+  uint64_t t_start = c->stats_enabled ? now_ns() : 0;
+  uint64_t t_rs_end = t_start;
   int use_switch_relay = c->switch_relay && !c->relay && c->ring == NULL && !c->hairpin_pacing &&
                          (phases & PIPE_PHASE_AG) && nbytes >= c->switch_relay_min_bytes &&
                          c->switch_twin[c->rank] >= 0;
@@ -2308,6 +2384,9 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
         return -1;
       }
       rs++;
+      if (rs == chunks && c->stats_enabled) {
+        t_rs_end = now_ns();
+      }
       posted = 1;
     }
     int ag_allowed = (!serial_phases || rs == chunks);
@@ -2363,7 +2442,20 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
       }
     }
   }
-  return pipe_op_release(c, seq, "two-shot");
+  uint64_t t_ag_end = c->stats_enabled ? now_ns() : 0;
+  int rel_rc = pipe_op_release(c, seq, "two-shot");
+  if (c->stats_enabled && kind < 10) {
+    uint64_t t_rel_end = now_ns();
+    if (phases & PIPE_PHASE_RS) {
+      c->kind_stats[kind].rs_ns += (t_rs_end - t_start);
+    }
+    if (phases & PIPE_PHASE_AG) {
+      uint64_t ag_base = (phases & PIPE_PHASE_RS) ? t_rs_end : t_start;
+      c->kind_stats[kind].ag_ns += (t_ag_end - ag_base);
+    }
+    c->kind_stats[kind].rel_ns += (t_rel_end - t_ag_end);
+  }
+  return rel_rc;
 }
 
 static inline void ring_dir_shard_bounds(const roce_ctx_t* c, int dir, int shard, uint32_t total,
@@ -2745,8 +2837,16 @@ static void* proxy_main(void* arg) {
           atomic_store(&c->failed, 1);
           return NULL;
         }
+        if (c->stats_enabled && c->stats_burst_ops >= 32 && ((idle & 1023u) == 0)) {
+          if (now_ns() - c->stats_last_op_end_ns >= UINT64_C(250000000)) {
+            flush_stats(c);
+          }
+        }
       }
       if (idle >= ROCE_IDLE_SPINS) {
+        if (c->stats_enabled && c->stats_burst_ops > 0) {
+          flush_stats(c);
+        }
         nanosleep(&nap, NULL);
       }
       continue;
@@ -2769,6 +2869,7 @@ static void* proxy_main(void* arg) {
       uint32_t slot = s & 1u;
       uint32_t nbytes = ctrl[CTRL_SLOT_NBYTES + slot];
       uint32_t kind = ctrl[CTRL_SLOT_KIND + slot];
+      uint64_t op_t0 = c->stats_enabled ? now_ns() : 0;
       int rc;
       if (kind == KIND_ONESHOT) {
         rc = post_op(c, s, nbytes);
@@ -2789,7 +2890,7 @@ static void* proxy_main(void* arg) {
           uint32_t chunks = ctrl[CTRL_SLOT_CHUNKS + slot];
           rc = kind_1hop(kind)
                    ? run_ring_bidir_op(c, s, nbytes, chunk_packs, chunks, phases, credit)
-                   : run_pipe_op(c, s, nbytes, chunk_packs, chunks, phases, credit);
+                   : run_pipe_op(c, s, kind, nbytes, chunk_packs, chunks, phases, credit);
         }
       } else {
         snprintf(c->err, sizeof(c->err), "unknown op kind %u at seq %u", kind, s);
@@ -2799,10 +2900,24 @@ static void* proxy_main(void* arg) {
         atomic_store(&c->failed, 1);
         return NULL;
       }
+      if (c->stats_enabled) {
+        uint64_t op_t1 = now_ns();
+        if (c->stats_burst_ops == 0) {
+          c->stats_burst_start_ns = op_t0;
+        }
+        c->stats_last_op_end_ns = op_t1;
+        c->stats_burst_ops++;
+        if (kind < 10) {
+          c->kind_stats[kind].count++;
+          c->kind_stats[kind].bytes += nbytes;
+          c->kind_stats[kind].total_ns += (op_t1 - op_t0);
+        }
+      }
       c->last_seq = s;
       c->last_kind = kind;
     }
   }
+  flush_stats(c);
   return NULL;
 }
 
