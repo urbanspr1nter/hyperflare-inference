@@ -313,7 +313,7 @@ async fn read_raw_body(limit: usize, request: Request) -> std::result::Result<Ra
         .to_owned();
     let (parts, body) = request.into_parts();
     let bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        http::body_read_timeout(),
         axum::body::to_bytes(body, limit),
     )
     .await

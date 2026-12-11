@@ -9,6 +9,17 @@ use super::*;
 use futures_util::StreamExt;
 use std::{io::Read, task::Poll};
 
+const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 600;
+
+pub(super) fn body_read_timeout() -> Duration {
+    let secs = std::env::var("FLARE_BODY_READ_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_BODY_READ_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
 pub(super) fn error(
     protocol: Protocol,
     status: StatusCode,
@@ -179,7 +190,7 @@ pub(super) async fn generate(
         .unwrap_or("identity")
         .to_owned();
     let bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        body_read_timeout(),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
     )
     .await
